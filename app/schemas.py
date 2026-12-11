@@ -374,6 +374,13 @@ class CampaignStats(BaseModel):
     open_rate: float = 0.0
     click_rate: float = 0.0
     needs_custom_email: int = 0
+    # Active/contacted leads whose Lead.email_verification_status is
+    # "pending" — excluded from ``total_leads``/``scheduled`` by
+    # campaign_lead_schedule_eligibility_clause() because they can't be
+    # queued yet, but they are NOT done: they'll get a slot once verification
+    # resolves them. The frontend must treat this as "still working" rather
+    # than completed even when ``scheduled`` is currently 0.
+    pending_verification: int = 0
 
     class Config:
         from_attributes = True

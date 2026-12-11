@@ -10,7 +10,7 @@ import urllib.parse
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -50,7 +50,9 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 class GmailSyncConfig(BaseModel):
     push_topic: str = ""
     webhook_token: str = ""
-    sync_interval_minutes: int = 5
+    # Floor of 5 minutes (12 syncs/hour) — lower values hammer IMAP hosts with
+    # back-to-back connections and have triggered provider-side throttling.
+    sync_interval_minutes: int = Field(default=5, ge=5)
 
 
 # ---------------------------------------------------------------------------

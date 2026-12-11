@@ -67,8 +67,9 @@ async def lifespan(app: FastAPI):
 
     async with AsyncSessionLocal() as db:
         try:
+            from app.app_settings import UNIBOX_SYNC_MIN_INTERVAL_MINUTES
             sync_cfg = await get_gmail_sync_config(db)
-            unibox_interval_minutes = max(1, int(sync_cfg.get("sync_interval_minutes", 5)))
+            unibox_interval_minutes = max(UNIBOX_SYNC_MIN_INTERVAL_MINUTES, int(sync_cfg.get("sync_interval_minutes", 5)))
         except Exception:
             logging.getLogger("quickly").exception("Failed loading unibox sync config; using default interval")
             unibox_interval_minutes = 5
@@ -124,6 +125,20 @@ async def lifespan(app: FastAPI):
             id="slot_scan",
             replace_existing=True,
             max_instances=1,
+        )
+        # Safety net: resume any lead stuck at email_verification_status='pending'
+        # left over from a crash/restart/deploy that killed a verification run
+        # mid-way. Cheap no-op when nothing is orphaned (see campaigns.py).
+        # next_run_time fires once ~10s after boot so a restart doesn't leave
+        # leads stranded for up to a full interval before catching up.
+        schedule.add_job(
+            campaigns.run_verification_resume_job,
+            "interval",
+            minutes=2,
+            id="verification_resume",
+            replace_existing=True,
+            max_instances=1,
+            next_run_time=_dt.now(_tz.utc) + _td(seconds=10),
         )
         schedule.start()
 

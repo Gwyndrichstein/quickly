@@ -800,11 +800,36 @@ async def order_campaign_leads_prioritizing_partials(
     return [cl.id for cl in ordered]
 
 
+# Postgres advisory lock key — arbitrary constant, just needs to be unique
+# across the app (distinct from _VERIFICATION_RESUME_LOCK_KEY = 849201 in
+# app/routers/campaigns.py). Serializes recalculate_all_campaigns across
+# worker processes: see recalculate_all_campaigns docstring for why this is
+# required, not optional.
+_RECALC_ALL_LOCK_KEY = 849202
+
+
 async def recalculate_all_campaigns(db: AsyncSession) -> dict:
     """Recalculate queue slots for all campaigns while preserving inbox assignments.
 
     Callers: send job (await inline), HTTP ``sync=true``, smoke tests, or
-    :func:`run_recalculate_all_in_new_session` for deferred runs.
+    :func:`run_recalculate_all_in_new_session` for deferred runs — any of
+    these can fire close together (e.g. several lead-deletions in a row each
+    enqueue their own background recalc), and a single run can take tens of
+    seconds for large campaigns.
+
+    This function wipes the entire ``queue_slot`` table (``clear_queue``,
+    committed immediately) and then spends that whole run rebuilding it. If
+    two runs ever overlap, one run's clear can land in the middle of the
+    other's rebuild, and both runs end up racing to INSERT the same
+    ``(campaign_lead_id, sequence_index)`` — the loser aborts with a
+    ``uq_campaign_lead_sequence`` violation, and because the earlier clear
+    was already committed, the queue is left wiped (or only partially
+    rebuilt) until some later call happens to succeed. From the outside this
+    looked like a campaign's queue silently going to 0 and the campaign
+    being mislabeled "Completed" even with thousands of leads left to send.
+    A session-level Postgres advisory lock (held for the duration of this
+    call, on the same connection/session passed in) makes overlapping calls
+    queue up and run one at a time instead of interleaving.
 
     Dispatches to the correct scheduling strategy:
     - **priority** (default): campaigns are processed in ascending ``priority`` order;
@@ -813,6 +838,21 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
       leads are interleaved in batch-size chunks to keep the slot-count cache alive
       across campaign boundaries.
     """
+    # Advisory locks are Postgres-only; tests run against SQLite (see
+    # app/database.py's _run_migrations dialect guard for the same pattern),
+    # where overlap across worker processes can't happen anyway.
+    use_lock = db.bind.dialect.name == "postgresql"
+    if use_lock:
+        await db.execute(select(func.pg_advisory_lock(_RECALC_ALL_LOCK_KEY)))
+    try:
+        return await _recalculate_all_campaigns_locked(db)
+    finally:
+        if use_lock:
+            await db.execute(select(func.pg_advisory_unlock(_RECALC_ALL_LOCK_KEY)))
+
+
+async def _recalculate_all_campaigns_locked(db: AsyncSession) -> dict:
+    """Body of recalculate_all_campaigns; only called while holding the advisory lock."""
     strategy = await get_scheduling_strategy(db)
     log.info("recalculate_all_campaigns: starting global recalculation (strategy=%s)", strategy)
 

@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import String, cast, delete, func, or_, select
 from sqlalchemy.orm import selectinload
-from datetime import date
+from datetime import date, datetime
 from typing import List
 
 from app.database import get_db
@@ -248,6 +248,21 @@ async def list_campaigns(db: AsyncSession = Depends(get_db)):
         )
         for cid, cnt in res.all():
             stats_map.setdefault(cid, {})["needs_custom_email"] = cnt
+
+        # leads still awaiting email verification — excluded from total_leads/
+        # scheduled above, but not "done": see CampaignStats.pending_verification.
+        res = await db.execute(
+            select(CampaignLead.campaign_id, func.count())
+            .join(Lead, CampaignLead.lead_id == Lead.id)
+            .where(
+                CampaignLead.campaign_id.in_(campaign_ids),
+                CampaignLead.enrollment_status.in_(("active", "contacted")),
+                Lead.email_verification_status == "pending",
+            )
+            .group_by(CampaignLead.campaign_id)
+        )
+        for cid, cnt in res.all():
+            stats_map.setdefault(cid, {})["pending_verification"] = cnt
     # convert raw counts stored in open_rate/click_rate keys into fractions
     for cid, stats in stats_map.items():
         sent = stats.get("emails_sent", 0) or 0
@@ -430,6 +445,18 @@ async def get_campaign(campaign_id: int, db: AsyncSession = Depends(get_db)):
         )
     )
     stats["needs_custom_email"] = res.scalar() or 0
+    # leads still awaiting email verification — see CampaignStats.pending_verification
+    res = await db.execute(
+        select(func.count())
+        .select_from(CampaignLead)
+        .join(Lead, CampaignLead.lead_id == Lead.id)
+        .where(
+            CampaignLead.campaign_id == campaign_id,
+            CampaignLead.enrollment_status.in_(("active", "contacted")),
+            Lead.email_verification_status == "pending",
+        )
+    )
+    stats["pending_verification"] = res.scalar() or 0
     return _campaign_to_response(campaign, inbox_map.get(campaign_id, []), stats)
 
 
@@ -1155,6 +1182,12 @@ async def _get_campaign_lead_page(
     page_size: int,
     db: AsyncSession,
     search: str = "",
+    status: str = "",
+    verification: str = "",
+    interest: str = "",
+    opened: str = "",
+    clicked: str = "",
+    replied: str = "",
 ):
     offset = (page - 1) * page_size
 
@@ -1163,6 +1196,53 @@ async def _get_campaign_lead_page(
     base_filter = [CampaignLead.campaign_id == campaign_id]
     if search_filter is not None:
         base_filter.append(search_filter)
+
+    st = (status or "").strip().lower()
+    if st and st != "all":
+        base_filter.append(func.coalesce(CampaignLead.enrollment_status, "active") == st)
+
+    intr = (interest or "").strip().lower()
+    if intr and intr != "all":
+        if intr == "unset":
+            base_filter.append(CampaignLead.interest_status.is_(None))
+        else:
+            base_filter.append(CampaignLead.interest_status == intr)
+
+    verif = (verification or "").strip().lower()
+    if verif and verif != "all":
+        if verif == "unverified":
+            base_filter.append(Lead.email_verification_status.is_(None))
+        else:
+            base_filter.append(Lead.email_verification_status == verif)
+
+    if opened in ("yes", "no"):
+        _exists_opened = exists(
+            select(1).select_from(EmailLog).where(
+                EmailLog.campaign_id == campaign_id,
+                EmailLog.lead_id == Lead.id,
+                EmailLog.opened == True,
+            )
+        )
+        base_filter.append(_exists_opened if opened == "yes" else ~_exists_opened)
+
+    if clicked in ("yes", "no"):
+        _exists_clicked = exists(
+            select(1).select_from(EmailLog).where(
+                EmailLog.campaign_id == campaign_id,
+                EmailLog.lead_id == Lead.id,
+                EmailLog.clicked == True,
+            )
+        )
+        base_filter.append(_exists_clicked if clicked == "yes" else ~_exists_clicked)
+
+    if replied in ("yes", "no"):
+        _exists_replied = exists(
+            select(1).select_from(LeadReply).where(
+                LeadReply.campaign_id == campaign_id,
+                LeadReply.lead_id == Lead.id,
+            )
+        )
+        base_filter.append(_exists_replied if replied == "yes" else ~_exists_replied)
 
     total_result = await db.execute(
         select(func.count(CampaignLead.id))
@@ -1191,6 +1271,12 @@ async def list_campaign_leads_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=500),
     search: str = Query("", max_length=255),
+    status: str = Query("", description="Enrollment status filter, e.g. bounced, unsubscribed"),
+    verification: str = Query("", description="Email verification status filter, e.g. invalid, catch_all, unverified"),
+    interest: str = Query("", description="Interest filter; 'unset' for no interest"),
+    opened: str = Query("", description="'yes' or 'no'"),
+    clicked: str = Query("", description="'yes' or 'no'"),
+    replied: str = Query("", description="'yes' or 'no'"),
     db: AsyncSession = Depends(get_db),
 ):
     rows, total = await _get_campaign_lead_page(
@@ -1199,6 +1285,12 @@ async def list_campaign_leads_page(
         page_size,
         db,
         search=search,
+        status=status,
+        verification=verification,
+        interest=interest,
+        opened=opened,
+        clicked=clicked,
+        replied=replied,
     )
     lead_ids = [lead.id for _cl, lead in rows]
     cl_ids = [cl.id for cl, _lead in rows]
@@ -1978,6 +2070,59 @@ async def send_test_email(
     return {"ok": True, "message_id": result.message_id}
 
 
+@router.post("/{campaign_id}/recalculate-queue")
+async def recalculate_campaign_queue(campaign_id: int, db: AsyncSession = Depends(get_db)):
+    """Clear and rebuild queue slots for this campaign only (other campaigns untouched)."""
+    campaign_res = await db.execute(select(Campaign).where(Campaign.id == campaign_id))
+    campaign = campaign_res.scalar_one_or_none()
+    if not campaign:
+        raise HTTPException(404, "Campaign not found")
+
+    await db.execute(
+        delete(QueueSlot).where(
+            QueueSlot.campaign_lead_id.in_(
+                select(CampaignLead.id).where(CampaignLead.campaign_id == campaign_id)
+            )
+        )
+    )
+    await db.commit()
+
+    if getattr(campaign, "paused", False):
+        log.info("recalculate_campaign_queue: campaign %s is paused — queue cleared, nothing rebuilt", campaign_id)
+        return {"ok": True, "slots": 0}
+
+    _sched_eligible = campaign_lead_schedule_eligibility_clause()
+    cl_result = await db.execute(
+        select(CampaignLead)
+        .join(Lead, CampaignLead.lead_id == Lead.id)
+        .where(CampaignLead.campaign_id == campaign_id, _sched_eligible)
+        .order_by(CampaignLead.id)
+    )
+    campaign_leads = cl_result.scalars().all()
+
+    if not campaign_leads:
+        log.info("recalculate_campaign_queue: campaign %s has no eligible leads", campaign_id)
+        return {"ok": True, "slots": 0}
+
+    from app.routers.schedule import order_campaign_leads_prioritizing_partials
+    from app.queue_logic import recalculate_queue_after_sequence_change_for_leads
+
+    ordered_cl_ids = await order_campaign_leads_prioritizing_partials(db, campaign_leads)
+    await recalculate_queue_after_sequence_change_for_leads(db, ordered_cl_ids)
+
+    slot_count = await db.execute(
+        select(func.count(QueueSlot.id))
+        .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
+        .where(CampaignLead.campaign_id == campaign_id)
+    )
+    total_slots = slot_count.scalar() or 0
+    log.info(
+        "recalculate_campaign_queue: campaign=%s leads=%d slots=%d",
+        campaign_id, len(ordered_cl_ids), total_slots,
+    )
+    return {"ok": True, "slots": total_slots}
+
+
 @router.get("/{campaign_id}/queue")
 async def list_queue(campaign_id: int, db: AsyncSession = Depends(get_db)):
     """Queue slots for this campaign; includes inbox email per slot."""
@@ -2604,6 +2749,9 @@ async def _detect_providers_background(lead_email_pairs: list[tuple[int, str]]) 
         await db.commit()
 
 
+_VERIFICATION_IN_PROGRESS: set[int] = set()
+
+
 async def _run_background_verification(lead_ids: list[int], *, reverify: bool = False):
     """Verify emails for the given lead IDs in the background.
 
@@ -2612,11 +2760,23 @@ async def _run_background_verification(lead_ids: list[int], *, reverify: bool = 
 
     Valid leads are scheduled in rolling 60-second batches so that early
     finishers are not held up waiting for the full list to complete.
+
+    Guards against two overlapping calls processing the same lead twice (e.g.
+    a double-triggered import/verify click): any lead_id already claimed by a
+    still-running call is skipped here, and claims are released when this
+    call finishes (success or failure).
     """
     import asyncio as _asyncio
+
+    lead_ids = [lid for lid in lead_ids if lid not in _VERIFICATION_IN_PROGRESS]
+    if not lead_ids:
+        log.info("Background verification: all requested leads already being processed, skipping")
+        return
+    _VERIFICATION_IN_PROGRESS.update(lead_ids)
     from app.database import AsyncSessionLocal
     from app.app_settings import (
         get_setting,
+        put_setting,
         EMAIL_VERIFICATION_API_KEY,
         EMAIL_VERIFICATION_PROVIDER,
         EMAIL_VERIFICATION_ENABLED,
@@ -2627,9 +2787,11 @@ async def _run_background_verification(lead_ids: list[int], *, reverify: bool = 
         EMAIL_VERIFICATION_CUSTOM_METHOD,
     )
     from app.email_verification import verify_single, BLOCK_SEND_STATUSES, PENDING, CustomHttpProvider
+    from app import time as _time
     import json
 
     _FLUSH_INTERVAL = 60  # seconds between rolling schedule flushes
+    _HEARTBEAT_KEY = "verification_heartbeat_at"
 
     async def _flush_valid(valid_ids: list[int], flush_db) -> None:
         """Schedule a batch of newly-verified valid leads (grouped by campaign)."""
@@ -2643,12 +2805,27 @@ async def _run_background_verification(lead_ids: list[int], *, reverify: bool = 
         for _cl in _cl_res.scalars().all():
             _campaign_groups.setdefault(_cl.campaign_id, []).append(_cl.id)
         for _cid, _cl_ids in _campaign_groups.items():
+            # Skip campaign_leads that already have a slot — guards against
+            # overlapping verification runs both trying to schedule the same
+            # lead, which would otherwise violate uq_campaign_lead_sequence
+            # and (if left uncommitted) poison the session for every batch
+            # after it, silently killing the whole background task.
+            _existing_res = await flush_db.execute(
+                select(QueueSlot.campaign_lead_id).where(
+                    QueueSlot.campaign_lead_id.in_(_cl_ids)
+                )
+            )
+            _already_slotted = {r[0] for r in _existing_res.all()}
+            _fresh_cl_ids = [cid for cid in _cl_ids if cid not in _already_slotted]
+            if not _fresh_cl_ids:
+                continue
             try:
-                await _rsfnlb(flush_db, _cl_ids, _cid)
-                log.info("Batch-scheduled %d verified leads for campaign %s", len(_cl_ids), _cid)
+                await _rsfnlb(flush_db, _fresh_cl_ids, _cid)
+                await flush_db.commit()
+                log.info("Batch-scheduled %d verified leads for campaign %s", len(_fresh_cl_ids), _cid)
             except Exception as _exc:
+                await flush_db.rollback()
                 log.exception("Failed to schedule verified leads for campaign %s: %s", _cid, _exc)
-        await flush_db.commit()
 
     async with AsyncSessionLocal() as db:
         try:
@@ -2696,6 +2873,14 @@ async def _run_background_verification(lead_ids: list[int], *, reverify: bool = 
 
             for lead in leads:
                 try:
+                    # Heartbeat so other worker processes can tell this lead
+                    # set is actively being worked on (see
+                    # run_verification_resume_job) rather than orphaned by a
+                    # crash — committed unconditionally, independent of which
+                    # branch this iteration takes below.
+                    await put_setting(db, _HEARTBEAT_KEY, _time.utcnow().isoformat() + "Z")
+                    await db.commit()
+
                     old_verif = lead.email_verification_status
                     old_status = lead.status
 
@@ -2786,6 +2971,74 @@ async def _run_background_verification(lead_ids: list[int], *, reverify: bool = 
                 await db.commit()
             except Exception:
                 pass
+
+        _VERIFICATION_IN_PROGRESS.difference_update(lead_ids)
+
+
+# Postgres advisory lock key — arbitrary constant, just needs to be unique
+# across the app. Guards the short "check heartbeat, decide, claim" window
+# below so two uvicorn worker processes can never both decide to resume the
+# same orphaned leads on the same tick (the in-memory _VERIFICATION_IN_PROGRESS
+# guard only protects within a single process).
+_VERIFICATION_RESUME_LOCK_KEY = 849201
+_VERIFICATION_HEARTBEAT_STALE_AFTER_SECONDS = 90
+
+
+async def run_verification_resume_job() -> None:
+    """Pick up any leads stuck at email_verification_status='pending' that are
+    not currently claimed by a live run — e.g. left over from a server crash,
+    restart, or deploy that killed a previous verification task mid-way.
+
+    Multiple uvicorn workers each run their own copy of this job on their own
+    schedule. A Postgres advisory lock serializes the brief "is the heartbeat
+    stale?" decision across processes so only one of them ever resumes a
+    given orphaned batch; the others see a freshly-claimed heartbeat and
+    back off. The lock is held only for that decision, not for the (possibly
+    hours-long) verification run itself — the run is fired as a detached
+    task, same as the normal "Verify all" trigger path.
+    """
+    from app.database import AsyncSessionLocal
+    from app.app_settings import get_setting, put_setting
+    from app import time as _time
+
+    async with AsyncSessionLocal() as db:
+        got_lock = (
+            await db.execute(select(func.pg_try_advisory_lock(_VERIFICATION_RESUME_LOCK_KEY)))
+        ).scalar()
+        if not got_lock:
+            return  # another worker is deciding this tick; nothing to do here
+        try:
+            heartbeat_raw = await get_setting(db, "verification_heartbeat_at")
+            if heartbeat_raw:
+                try:
+                    age = (_time.utcnow() - datetime.fromisoformat(heartbeat_raw.rstrip("Z"))).total_seconds()
+                except ValueError:
+                    age = _VERIFICATION_HEARTBEAT_STALE_AFTER_SECONDS + 1
+                if age < _VERIFICATION_HEARTBEAT_STALE_AFTER_SECONDS:
+                    return  # some process (this one or another) is actively verifying
+
+            result = await db.execute(
+                select(Lead.id).where(Lead.email_verification_status == "pending")
+            )
+            pending_ids = [r[0] for r in result.all()]
+            orphaned = [lid for lid in pending_ids if lid not in _VERIFICATION_IN_PROGRESS]
+            if not orphaned:
+                return
+
+            # Claim immediately so any other worker's tick in the next few
+            # seconds sees a fresh heartbeat and backs off, before the actual
+            # run (which writes its own heartbeat per-lead) even starts.
+            await put_setting(db, "verification_heartbeat_at", _time.utcnow().isoformat() + "Z")
+            await db.commit()
+        finally:
+            await db.execute(select(func.pg_advisory_unlock(_VERIFICATION_RESUME_LOCK_KEY)))
+
+    log.info(
+        "run_verification_resume_job: resuming %d pending lead(s) orphaned by a previous interrupted run",
+        len(orphaned),
+    )
+    import asyncio as _asyncio
+    _asyncio.create_task(_run_background_verification(orphaned, reverify=False))
 
 
 @router.post("/{campaign_id}/leads/verify")

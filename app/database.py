@@ -216,6 +216,11 @@ async def _run_migrations(conn) -> None:
         # view and quoted follow-ups reproduce what was actually sent even when
         # the template uses {{random: ...}} (which cannot be re-derived later).
         "ALTER TABLE email_log ADD COLUMN IF NOT EXISTS body TEXT NULL",
+        # 2026-11-02: atomic per-slot claim to fix duplicate sends when running
+        # multiple uvicorn worker processes (each with its own APScheduler
+        # instance racing to send the same due QueueSlot) — see app/jobs.py
+        # send_slot_job / _claim_queue_slot.
+        "ALTER TABLE queue_slot ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP WITHOUT TIME ZONE NULL",
     ]
     # custom_email_override table (IF NOT EXISTS — must be a separate stmt
     # because it uses raw SQL, not ALTER TABLE)

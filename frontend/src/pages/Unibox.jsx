@@ -497,6 +497,31 @@ export default function Unibox() {
     }
   };
 
+  const [markingReply, setMarkingReply] = useState(false);
+
+  const handleMarkAsReply = async () => {
+    if (!selectedThread) return;
+    setMarkingReply(true);
+    try {
+      const res = await uniboxRequest(
+        `/unibox/threads/${encodeURIComponent(selectedThread.thread_id)}/mark-reply?inbox_id=${selectedThread.inbox_id}`,
+        { method: 'POST' },
+      );
+      const campaignCount = res?.campaign_ids?.length || 0;
+      notify({
+        type: 'success',
+        message: campaignCount > 0
+          ? `Marked as reply (${campaignCount} campaign${campaignCount === 1 ? '' : 's'} updated).`
+          : 'Already marked as reply for this lead.',
+      });
+      await loadConversations({ silent: true });
+    } catch (err) {
+      notify({ type: 'error', message: err.message || 'Failed to mark as reply.' });
+    } finally {
+      setMarkingReply(false);
+    }
+  };
+
   const { count: unreadCount } = useUniboxNotifications();
 
   return (
@@ -622,11 +647,21 @@ export default function Unibox() {
 
           {selectedThread && !threadLoading && (
             <>
-              <div className="border-b border-gray-200 pb-3 mb-3">
-                <h2 className="text-lg font-semibold truncate">{selectedThread.subject || '(no subject)'}</h2>
-                <p className="text-xs text-gray-500">
-                  Inbox: {selectedThread.inbox_account || selectedThread.gmail_account} | Last update: {formatDateTime(selectedThread.last_message_timestamp)}
-                </p>
+              <div className="border-b border-gray-200 pb-3 mb-3 flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold truncate">{selectedThread.subject || '(no subject)'}</h2>
+                  <p className="text-xs text-gray-500">
+                    Inbox: {selectedThread.inbox_account || selectedThread.gmail_account} | Last update: {formatDateTime(selectedThread.last_message_timestamp)}
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  onClick={handleMarkAsReply}
+                  disabled={markingReply}
+                  title="Mark this conversation as a lead reply if automatic detection missed it (e.g. during a sync outage)."
+                >
+                  {markingReply ? 'Marking...' : 'Mark as Reply'}
+                </Button>
               </div>
 
               <div ref={threadScrollRef} className="flex-1 min-h-0 overflow-y-auto pr-1">

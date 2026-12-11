@@ -161,15 +161,22 @@ async def set_scheduling_strategy(db: AsyncSession, strategy: str) -> None:
 
 # Gmail reply sync / push settings --------------------------------------------
 
+# Hard floor for the unibox sync cadence (applies to Gmail, Office 365, and
+# SMTP/IMAP inboxes alike — they all share this one interval). 5 minutes caps
+# connection attempts at 12/hour per inbox; some IMAP hosts (e.g.
+# mail.spacemail.com) throttle/temporarily block IPs that connect more often.
+UNIBOX_SYNC_MIN_INTERVAL_MINUTES = 5
+
+
 async def get_gmail_sync_config(db: AsyncSession) -> dict:
     """Return Gmail push/poll sync settings."""
     topic = await get_setting(db, GMAIL_PUSH_TOPIC_KEY) or ""
     webhook_token = await get_setting(db, GMAIL_PUSH_WEBHOOK_TOKEN_KEY) or ""
     interval_raw = await get_setting(db, GMAIL_REPLY_SYNC_INTERVAL_MINUTES_KEY) or "5"
     try:
-        interval_minutes = max(1, int(interval_raw))
+        interval_minutes = max(UNIBOX_SYNC_MIN_INTERVAL_MINUTES, int(interval_raw))
     except Exception:
-        interval_minutes = 5
+        interval_minutes = UNIBOX_SYNC_MIN_INTERVAL_MINUTES
     return {
         "push_topic": topic,
         "push_topic_configured": bool(topic),
@@ -188,7 +195,11 @@ async def save_gmail_sync_config(
     """Persist Gmail push/poll sync settings."""
     await put_setting(db, GMAIL_PUSH_TOPIC_KEY, push_topic.strip())
     await put_setting(db, GMAIL_PUSH_WEBHOOK_TOKEN_KEY, webhook_token.strip())
-    await put_setting(db, GMAIL_REPLY_SYNC_INTERVAL_MINUTES_KEY, str(max(1, int(sync_interval_minutes))))
+    await put_setting(
+        db,
+        GMAIL_REPLY_SYNC_INTERVAL_MINUTES_KEY,
+        str(max(UNIBOX_SYNC_MIN_INTERVAL_MINUTES, int(sync_interval_minutes))),
+    )
     await db.flush()
 
 

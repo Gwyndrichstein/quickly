@@ -28,6 +28,7 @@ from app.unibox import (
     get_thread_messages,
     hydrate_thread_on_demand,
     list_unibox_conversations,
+    mark_thread_as_manual_reply,
     mark_thread_read,
     queue_backfill_for_all_inboxes,
     queue_backfill_for_inbox,
@@ -121,6 +122,21 @@ async def mark_unibox_thread_read(
         raise HTTPException(status_code=404, detail="Thread not found")
     await db.commit()
     return {"ok": True, "thread_id": thread_id}
+
+
+@router.post("/threads/{thread_id}/mark-reply")
+async def mark_unibox_thread_as_reply(
+    thread_id: str,
+    inbox_id: int = Query(..., ge=1),
+    db: AsyncSession = Depends(get_db),
+):
+    """Manually flag a thread as a lead reply — fallback for when automatic
+    IMAP/Gmail/Office 365 detection misses a real reply (e.g. a sync outage)."""
+    result = await mark_thread_as_manual_reply(db, thread_id=thread_id, inbox_id=inbox_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Vlákno nenalezeno nebo není napárované na žádného leada/kampaň.")
+    await db.commit()
+    return {"ok": True, "thread_id": thread_id, **result}
 
 
 _SYNC_PROVIDERS = ("gmail", "office365", "smtp")

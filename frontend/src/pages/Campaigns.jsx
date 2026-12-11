@@ -147,6 +147,7 @@ export default function Campaigns() {
                 const totalLeads = stats.total_leads || 0;
                 const emailsSent = stats.emails_sent || 0;
                 const scheduled = stats.scheduled || 0; // newly added field
+                const pendingVerification = stats.pending_verification || 0;
                 // instead of assuming every enrolled lead will receive every
                 // sequence, compute progress as sent / (sent + scheduled).  slots
                 // are removed when a lead replies, so replied leads immediately
@@ -159,7 +160,10 @@ export default function Campaigns() {
                 // Determine campaign state for display
                 // When paused: scheduled slots were cleared, so denom == emailsSent
                 // which makes percent = 100%, but it's misleading.
-                const isCompleted = !c.paused && scheduled === 0 && emailsSent > 0;
+                // scheduled === 0 does NOT mean "done" — leads still awaiting email
+                // verification (pendingVerification) have no slot yet but will get
+                // one once verification resolves them, so they must block "Completed".
+                const isCompleted = !c.paused && scheduled === 0 && pendingVerification === 0 && emailsSent > 0;
                 const isPaused = !!c.paused;
 
                 // For paused campaigns, compute progress against total leads

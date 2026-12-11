@@ -340,6 +340,13 @@ class QueueSlot(Base):
     variant_id = Column(
         Integer, ForeignKey("sequence_variant.id", ondelete="SET NULL"), nullable=True, default=None
     )
+    # Atomic claim marker so two uvicorn worker processes (each running its own
+    # APScheduler instance against the same slot_scan job) can never both send
+    # the same slot: send_slot_job claims it with an UPDATE ... WHERE
+    # claimed_at IS NULL before doing any work, and releases it when done.
+    # A stale claim (worker crashed mid-send) expires after
+    # _SLOT_CLAIM_STALE_SECONDS in app/jobs.py so the slot isn't stuck forever.
+    claimed_at = Column(DateTime, nullable=True, default=None)
     campaign_lead = relationship("CampaignLead", back_populates="queue_slots")
     inbox = relationship("Inbox")
     variant = relationship("SequenceVariant", foreign_keys=[variant_id])

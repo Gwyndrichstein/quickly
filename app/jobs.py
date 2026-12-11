@@ -11,7 +11,7 @@ import re
 import secrets
 from datetime import datetime, date, time, timedelta
 from email.utils import make_msgid
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 try:
@@ -1130,14 +1130,85 @@ async def run_send_job():
 # Per-slot job: fired by APScheduler at the slot's exact scheduled_date
 # ---------------------------------------------------------------------------
 
+# How long a claim is honoured before it's considered abandoned (e.g. the
+# worker process that claimed it crashed or was killed mid-send) and the slot
+# becomes claimable again. Must comfortably exceed how long a real send can
+# take (network call to Gmail/O365/SMTP) so a slow-but-alive send is never
+# mistaken for an abandoned one.
+_SLOT_CLAIM_STALE_SECONDS = 300
+
+
+async def _claim_queue_slot(slot_id: int) -> bool:
+    """Atomically mark *slot_id* as claimed by this process; True if it won the claim.
+
+    Deployments run multiple uvicorn worker processes (see
+    ecosystem.quickly.config.cjs), each with its own independent APScheduler
+    instance polling the same ``queue_slot`` table. Without this, two
+    processes could both pass every pre-flight check for the same slot and
+    both send the email (the historical cause of duplicate campaign sends).
+    The UPDATE below is a single statement whose WHERE clause Postgres
+    evaluates under the row's lock, so when two processes race, exactly one
+    UPDATE matches and returns a row — the loser sees no row and backs off.
+    """
+    now = time_provider.now()
+    stale_cutoff = now - timedelta(seconds=_SLOT_CLAIM_STALE_SECONDS)
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            update(QueueSlot)
+            .where(
+                QueueSlot.id == slot_id,
+                or_(QueueSlot.claimed_at.is_(None), QueueSlot.claimed_at < stale_cutoff),
+            )
+            .values(claimed_at=now)
+            .returning(QueueSlot.id)
+        )
+        won = res.first() is not None
+        await session.commit()
+        return won
+
+
+async def _release_queue_slot_claim(slot_id: int) -> None:
+    """Clear the claim on *slot_id* so a later scan can retry it.
+
+    A no-op (0 rows matched) if the slot was already deleted, which is the
+    common case on a successful send or a permanent failure.
+    """
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(QueueSlot).where(QueueSlot.id == slot_id).values(claimed_at=None)
+        )
+        await session.commit()
+
+
 async def send_slot_job(slot_id: int) -> None:
+    """Claim and send a single queue slot identified by *slot_id*.
+
+    Thin wrapper around ``_send_slot_job_locked``: claims the slot first so
+    that at most one worker process ever executes the send for a given slot,
+    then always releases the claim afterwards (success, early-return, or
+    exception) so an un-sent slot remains retryable on the next scan.
+    """
+    if not await _claim_queue_slot(slot_id):
+        log.info(
+            "send_slot_job: slot %d already claimed by another worker process, skipping",
+            slot_id,
+        )
+        return
+    try:
+        await _send_slot_job_locked(slot_id)
+    finally:
+        await _release_queue_slot_claim(slot_id)
+
+
+async def _send_slot_job_locked(slot_id: int) -> None:
     """Send a single queue slot identified by *slot_id*.
 
     Called by APScheduler as a DateTrigger job at the slot's ``scheduled_date``.
     All business-rule checks (quota, rate limit, sending window, etc.) are
     applied here; a slot that cannot be sent at fire time is simply skipped –
     the slot row remains in the database so the next recalculation can
-    reschedule it.
+    reschedule it. Only called via ``send_slot_job``, which guarantees this
+    runs for a given slot_id in at most one worker process at a time.
     """
     global last_send_job_run, last_send_job_sent_count
 

@@ -51,6 +51,17 @@ export default function CampaignDetail() {
   const [leadsHasMore, setLeadsHasMore] = useState(false);
   const [leadsSearch, setLeadsSearch] = useState("");
   const LEADS_PAGE_SIZE = 100;
+
+  // filters: { status, interest, opened, replied, clicked, verification }
+  const [filters, setFilters] = useState({
+    status: 'all',
+    interest: 'all',
+    opened: 'all',
+    replied: 'all',
+    clicked: 'all',
+    verification: 'all',
+  });
+  const setFilter = (key, val) => setFilters(prev => ({ ...prev, [key]: val }));
   const [queueData, setQueueData] = useState(() => apiCache.get(`/campaigns/${id}/queue`) || []);
   const [sentData, setSentData] = useState(() => apiCache.get(`/campaigns/${id}/sent`) || []);
   const [queueFilter, setQueueFilter] = useState(null);
@@ -107,10 +118,17 @@ export default function CampaignDetail() {
   const loadLeads = useCallback(async (page = 1, search = leadsSearch) => {
     try {
       const q = (search || "").trim();
-      const searchParam = q ? `&search=${encodeURIComponent(q)}` : "";
-      const res = await api.get(
-        `/campaigns/${id}/leads/page?page=${page}&page_size=${LEADS_PAGE_SIZE}${searchParam}`
-      );
+      const params = new URLSearchParams();
+      params.set('page', page);
+      params.set('page_size', LEADS_PAGE_SIZE);
+      if (q) params.set('search', q);
+      if (filters.status !== 'all') params.set('status', filters.status);
+      if (filters.interest !== 'all') params.set('interest', filters.interest);
+      if (filters.verification !== 'all') params.set('verification', filters.verification);
+      if (filters.opened !== 'all') params.set('opened', filters.opened);
+      if (filters.clicked !== 'all') params.set('clicked', filters.clicked);
+      if (filters.replied !== 'all') params.set('replied', filters.replied);
+      const res = await api.get(`/campaigns/${id}/leads/page?${params.toString()}`);
       setLeads(res.items || []);
       setLeadsTotal(res.total || 0);
       setLeadsHasMore(!!res.has_more);
@@ -118,7 +136,18 @@ export default function CampaignDetail() {
     } catch (e) {
       notify({ type: "error", message: "Failed to load campaign leads" });
     }
-  }, [id, leadsSearch]);
+  }, [id, leadsSearch, filters]);
+
+  // Re-fetch (reset to page 1) whenever a quick filter button changes —
+  // these used to only filter whatever page was already loaded in memory,
+  // which showed an empty list for e.g. "Invalid (62)" if none of those 62
+  // happened to be on the currently-loaded page.
+  useEffect(() => {
+    if (activeTab === 'leads') {
+      loadLeads(1, leadsSearch);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filters]);
 
   const handleLeadsSearchChange = useCallback((search) => {
     setLeadsSearch(search);
@@ -357,6 +386,9 @@ export default function CampaignDetail() {
           onLeadsPageChange={loadLeads}
           campaignId={id}
           refresh={refreshLeads}
+          filters={filters}
+          setFilter={setFilter}
+          setFilters={setFilters}
           onViewQueue={email => {
             setQueueFilter(email);
             setActiveTab('queue');
@@ -460,9 +492,10 @@ function deriveStatuses(lead) {
 }
 
 // ─── Leads Tab ────────────────────────────────────────────────────────────────
-function LeadsTab({ leads, leadsPage = 1, leadsTotal = 0, leadsHasMore = false, leadsSearch = "", onLeadsSearchChange, onLeadsPageChange, campaignId, refresh, onViewQueue }) {
+function LeadsTab({ leads, leadsPage = 1, leadsTotal = 0, leadsHasMore = false, leadsSearch = "", onLeadsSearchChange, onLeadsPageChange, campaignId, refresh, onViewQueue, filters, setFilter, setFilters }) {
   const notify  = useNotify();
   const confirm = useConfirm();
+  const hasActiveFilter = Object.values(filters).some(v => v !== 'all');
   const [mode, setMode]   = useState('single');
   const [single, setSingle] = useState({ email: '', name: '', custom: '' });
   const [bulk, setBulk]   = useState('');
@@ -553,17 +586,6 @@ function LeadsTab({ leads, leadsPage = 1, leadsTotal = 0, leadsHasMore = false, 
     }
   };
 
-  // filters: { status, interest, opened, replied, clicked, verification }
-  const [filters, setFilters] = useState({
-    status: 'all',
-    interest: 'all',
-    opened: 'all',
-    replied: 'all',
-    clicked: 'all',
-    verification: 'all',
-  });
-  const setFilter = (key, val) => setFilters(prev => ({ ...prev, [key]: val }));
-  const hasActiveFilter = Object.values(filters).some(v => v !== 'all');
 
   // All custom field names across all leads
   const customFields = useMemo(() => {

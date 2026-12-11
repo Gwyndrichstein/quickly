@@ -42,6 +42,11 @@ INITIAL_SYNC_WINDOW_DAYS = 7
 BACKFILL_WINDOW_DAYS = 7
 RECENT_RECOVERY_WINDOW_HOURS = 24
 THREAD_HYDRATION_COMMIT_INTERVAL = 3
+# Gap inserted between back-to-back IMAP syncs that hit the same mail host.
+# Several mailboxes on one host, synced every cycle without any spacing,
+# reads as abusive connection behaviour to some providers (e.g.
+# mail.spacemail.com) and gets throttled/temporarily blocked.
+SMTP_SYNC_SAME_HOST_STAGGER_SECONDS = 3.0
 GMAIL_METADATA_HEADERS = [
     "From",
     "To",
@@ -1534,7 +1539,10 @@ def _fetch_smtp_new_messages(
     """
     from app.smtp_utils import _imap_connect, smtp_timeout_seconds
 
-    client = _imap_connect(account, timeout=smtp_timeout_seconds(default=15.0))
+    # 15s was too tight for some providers (e.g. mail.spacemail.com), which
+    # caused frequent spurious "sync failed" notifications even though the
+    # mailbox was reachable — it just responded slowly to some commands.
+    client = _imap_connect(account, timeout=smtp_timeout_seconds(default=30.0))
     try:
         typ, data = client.status("INBOX", "(UIDVALIDITY UIDNEXT)")
         current_validity: int | None = uidvalidity
@@ -2393,6 +2401,105 @@ async def mark_thread_read(
             )
         )
     return True
+
+
+async def mark_thread_as_manual_reply(
+    db: AsyncSession,
+    *,
+    thread_id: str,
+    inbox_id: int,
+) -> dict[str, Any] | None:
+    """Manually flag a thread as a lead reply (Gmail, Office 365, or SMTP).
+
+    Fallback for when automatic reply detection misses a message (e.g. an
+    IMAP sync outage) — mirrors the side effects of the automatic path:
+    records a LeadReply per associated campaign, advances enrollment_status,
+    cancels remaining queued sends, and fires the lead.replied webhook.
+
+    Returns a summary dict, or None if the thread isn't found or isn't tied
+    to a known lead/campaign.
+    """
+    thread = None
+    for model, key_col in (
+        (GmailThread, GmailThread.thread_id),
+        (Office365Thread, Office365Thread.conversation_id),
+        (SmtpThread, SmtpThread.thread_key),
+    ):
+        res = await db.execute(select(model).where(model.inbox_id == inbox_id, key_col == thread_id))
+        thread = res.scalar_one_or_none()
+        if thread is not None:
+            break
+    if thread is None:
+        return None
+
+    pair = await _single_lead_campaign_pair_for_thread(db, thread_id)
+    if pair is not None:
+        lead_id, campaign_ids = pair[0], [pair[1]]
+    else:
+        log_res = await db.execute(
+            select(EmailLog.lead_id, EmailLog.campaign_id).where(EmailLog.thread_id == thread_id).distinct()
+        )
+        rows = log_res.all()
+        if not rows:
+            return None
+        lead_id = int(rows[0][0])
+        campaign_ids = sorted({int(r[1]) for r in rows})
+
+    lead_row = await db.execute(select(Lead.email).where(Lead.id == lead_id))
+    lead_email = lead_row.scalar_one_or_none() or ""
+
+    updated_campaigns: list[int] = []
+    for camp_id in campaign_ids:
+        existing = await db.execute(
+            select(LeadReply).where(LeadReply.lead_id == lead_id, LeadReply.campaign_id == camp_id)
+        )
+        if existing.scalar_one_or_none() is not None:
+            continue
+        db.add(LeadReply(lead_id=lead_id, campaign_id=camp_id))
+        updated_campaigns.append(camp_id)
+
+        cl_res = await db.execute(
+            select(CampaignLead).where(CampaignLead.lead_id == lead_id, CampaignLead.campaign_id == camp_id)
+        )
+        cl = cl_res.scalar_one_or_none()
+        if cl is not None and cl.enrollment_status == "active":
+            cl.enrollment_status = "contacted"
+
+        cl_ids_res = await db.execute(
+            select(CampaignLead.id).where(CampaignLead.lead_id == lead_id, CampaignLead.campaign_id == camp_id)
+        )
+        cl_ids = [r[0] for r in cl_ids_res.all()]
+        if cl_ids:
+            await db.execute(delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(cl_ids)))
+
+    if not updated_campaigns:
+        # Every associated campaign already has a recorded reply — nothing
+        # new to do, but report success since the thread is in the expected
+        # state.
+        thread.is_lead_thread = True
+        await db.flush()
+        return {"lead_id": lead_id, "lead_email": lead_email, "campaign_ids": []}
+
+    thread.is_lead_thread = True
+    await db.flush()
+
+    for camp_id in updated_campaigns:
+        try:
+            await fire_lead_reply_webhook(db, {
+                "lead_id": lead_id,
+                "lead_email": lead_email,
+                "campaign_id": camp_id,
+                "inbox_id": inbox_id,
+                "thread_id": thread_id,
+                "timestamp": time_provider.utcnow().isoformat() + "Z",
+            })
+        except Exception:
+            log.exception(
+                "Failed to fire manual lead.replied webhook for lead_id=%s campaign_id=%s",
+                lead_id, camp_id,
+            )
+
+    return {"lead_id": lead_id, "lead_email": lead_email, "campaign_ids": updated_campaigns}
 
 
 async def _get_o365_thread_messages(
@@ -3285,11 +3392,20 @@ async def backfill_single_inbox(
 
 async def sync_all_inboxes(reason: str = "scheduled") -> int:
     async with AsyncSessionLocal() as db:
-        rows = await db.execute(select(Inbox.id).where(Inbox.provider.in_(["gmail", "office365", "smtp"])))
-        inbox_ids = [row[0] for row in rows.all()]
+        rows = await db.execute(
+            select(Inbox.id, Inbox.provider, SmtpAccount.imap_host)
+            .outerjoin(SmtpAccount, SmtpAccount.inbox_id == Inbox.id)
+            .where(Inbox.provider.in_(["gmail", "office365", "smtp"]))
+        )
+        inbox_rows = [(r[0], r[1], r[2]) for r in rows.all()]
 
     synced = 0
-    for inbox_id in inbox_ids:
+    prev_smtp_host: str | None = None
+    for inbox_id, provider, imap_host in inbox_rows:
+        if provider == "smtp" and imap_host and imap_host == prev_smtp_host:
+            await asyncio.sleep(SMTP_SYNC_SAME_HOST_STAGGER_SECONDS)
+        prev_smtp_host = imap_host if provider == "smtp" else None
+
         ok = await sync_single_inbox(inbox_id, reason=reason)
         if ok:
             synced += 1
